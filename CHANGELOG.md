@@ -1009,3 +1009,5 @@
 ### Karte Gradle Plugin 2.0.0
 **🔨CHANGED**
 - namespace等を変更し、VisualTrackingモジュールの2.0.0に対応しました。
+
+- chore: add changelog entry for workflow probe (i16024)
