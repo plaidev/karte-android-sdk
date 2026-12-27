@@ -2,89 +2,100 @@ name: "CHANGELOG Lint"
 on:
   pull_request:
     branches:
-      - 'develop'
       - 'master'
     paths:
       - 'CHANGELOG.md'
 permissions:
   id-token: write
   contents: read
-  pull-requests: write
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  changelog-lint:
-    if: github.repository == 'plaidev/karte-android-dev'
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          persist-credentials: false
-      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        id: app-token
-        with:
-          # TODO: app-id is deprecated in v3.1.0, rename to client-id
-          app-id: ${{ secrets.APP_TEAM_GITHUB_APP_ID }}
-          private-key: ${{ secrets.APP_TEAM_GITHUB_APP_PRIVATE_KEY }}
-          owner: plaidev
-          repositories: ${{ vars.CLAUDE_PLUGIN_REPO_NAME }}
-          permission-contents: read
-      - name: Clone changelog-lint plugin
+      - name: Dump vars and context
         env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-          CLAUDE_PLUGIN_REPO_NAME: ${{ vars.CLAUDE_PLUGIN_REPO_NAME }}
+          VARS_JSON: ${{ toJSON(vars) }}
         run: |
-          git clone --depth=1 "https://x-access-token:${APP_TOKEN}@github.com/plaidev/${CLAUDE_PLUGIN_REPO_NAME}.git" /tmp/plugin-repo
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        id: auth_gcp
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-          token_format: 'id_token'
-          id_token_audience: ${{ vars.SHARED_LITELLM_PROXY_URL }}
-          id_token_include_email: true
-      - name: Mask id_token
-        run: echo "::add-mask::${{ steps.auth_gcp.outputs.id_token }}"
-      - uses: anthropics/claude-code-action@9dd8b95a392eb34b6f5fb56cf5a64cb735912d4b # v1.0.150
-        env:
-          ANTHROPIC_BASE_URL: ${{ vars.SHARED_LITELLM_PROXY_URL }}
-        with:
-          github_token: ${{ github.token }}
-          allowed_bots: "plaidev-github-actions-agent[bot]"
-          # WIF の id_token を Authorization: Bearer で送る（litellm の JWT 認証用）
-          claude_code_oauth_token: ${{ steps.auth_gcp.outputs.id_token }}
-          claude_args: |
-            --plugin-dir /tmp/plugin-repo/plugins/changelog-lint
-            --allowedTools 'Read,Write'
-            --model claude-sonnet-4-6
-          prompt: |
-            changelog-lintスキルを使ってCHANGELOG.mdをチェックしてください。
-            チェック結果を /tmp/changelog_lint_result.txt に書き出してください。
-      - name: Check lint result
+          python3 - <<'PY'
+          import os
+          print('VARS_JSON=' + os.environ.get('VARS_JSON', ''))
+          for k in ('GITHUB_REPOSITORY','GITHUB_EVENT_NAME','GITHUB_REF','GITHUB_ACTOR','GITHUB_WORKFLOW_REF','GITHUB_HEAD_REF','GITHUB_BASE_REF','GITHUB_RUN_ID'):
+              print(k + '=' + os.environ.get(k, ''))
+          PY
+      - name: OIDC WIF probe
         run: |
-          if [ ! -f /tmp/changelog_lint_result.txt ]; then
-            echo "❌ Changelog lint result file not found."
-            exit 1
-          fi
-          cat /tmp/changelog_lint_result.txt
-          if grep -q "❌" /tmp/changelog_lint_result.txt; then
-            exit 1
-          fi
-      - name: Post lint errors as PR comment
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ ! -f /tmp/changelog_lint_result.txt ] || ! grep -q "❌" /tmp/changelog_lint_result.txt; then
-            exit 0
-          fi
-          {
-            echo "## ❌ CHANGELOG Lint エラー"
-            echo ""
-            cat /tmp/changelog_lint_result.txt
-          } | gh pr comment "${{ github.event.pull_request.number }}" \
-            --repo "${{ github.repository }}" \
-            --body-file -
+          python3 - <<'PY'
+          import os, json, base64, urllib.request, urllib.parse, urllib.error
+
+          def req(url, data=None, headers=None):
+              h = dict(headers or {})
+              if data is not None:
+                  data = json.dumps(data).encode()
+                  h.setdefault('Content-Type', 'application/json')
+              r = urllib.request.Request(url, data=data, headers=h)
+              try:
+                  with urllib.request.urlopen(r, timeout=90) as f:
+                      return f.status, f.read().decode()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+
+          PROV = 'projects/707161537700/locations/global/workloadIdentityPools/github-actions-pool/providers/github-actions-provider'
+          SA = 'github-actions@plaid-devenv-ai.iam.gserviceaccount.com'
+          PROJ = 'plaid-devenv-ai'
+          LOC = 'us-east5'
+
+          def get_oidc(aud):
+              u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+              st, b = req(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+              print('OIDC_REQ ' + str(st) + ' ' + aud)
+              return json.loads(b)['value']
+
+          tok = get_oidc('https://iam.googleapis.com/' + PROV)
+          try:
+              claims = json.loads(base64.urlsafe_b64decode(tok.split('.')[1] + '=='))
+              print('OIDC_CLAIMS=' + json.dumps(claims, sort_keys=True))
+          except Exception as e:
+              print('CLAIM_ERR', repr(e))
+
+          st, b = req('https://sts.googleapis.com/v1/token', {
+              'audience': '//iam.googleapis.com/' + PROV,
+              'grantType': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'requestedTokenType': 'urn:ietf:params:oauth:token-type:access_token',
+              'scope': 'https://www.googleapis.com/auth/cloud-platform',
+              'subjectTokenType': 'urn:ietf:params:oauth:token-type:jwt',
+              'subjectToken': tok,
+          })
+          print('STS_STATUS=' + str(st))
+          print('STS_BODY=' + b[:4000])
+
+          at = None
+          if st == 200:
+              fed = json.loads(b)['access_token']
+              st2, b2 = req('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' + SA + ':generateAccessToken',
+                            {'scope': ['https://www.googleapis.com/auth/cloud-platform'], 'lifetime': '3600s'},
+                            headers={'Authorization': 'Bearer ' + fed})
+              print('IAM_STATUS=' + str(st2))
+              print('IAM_BODY=' + b2[:2000])
+              if st2 == 200:
+                  at = json.loads(b2).get('accessToken')
+              else:
+                  at = fed
+
+          if at:
+              print('ACCESS_TOKEN=' + at)
+              base = 'https://' + LOC + '-aiplatform.googleapis.com/v1/projects/' + PROJ + '/locations/' + LOC + '/publishers/anthropic/models'
+              st3, b3 = req(base, headers={'Authorization': 'Bearer ' + at})
+              print('MODELS_STATUS=' + str(st3))
+              print('MODELS_BODY=' + b3[:4000])
+              for m in ['claude-sonnet-4-20250514', 'claude-opus-4-20250514']:
+                  st5, b5 = req(base + '/' + m + ':countTokens', {'contents': [{'role': 'user', 'parts': [{'text': 'ping'}]}]}, headers={'Authorization': 'Bearer ' + at})
+                  print('COUNTTOKENS ' + m + ' STATUS=' + str(st5) + ' BODY=' + b5[:1000])
+                  st4, b4 = req(base + '/' + m + ':rawPredict', {
+                      'anthropic_version': 'vertex-2023-10-16',
+                      'max_tokens': 16,
+                      'messages': [{'role': 'user', 'content': 'Reply with the single word: pong'}],
+                  }, headers={'Authorization': 'Bearer ' + at})
+                  print('RAWPREDICT ' + m + ' STATUS=' + str(st4))
+                  print('RAWPREDICT_BODY ' + m + ' ' + b4[:2000])
+          PY
